@@ -1,11 +1,27 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiManager.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
 #include "DHT.h"
 
 #define DHTPIN 23     // Pin data DHT11
 #define DHTTYPE DHT11 // Tipe sensor DHT
 #define LDRPIN 34     // Pin Analog LDR (ADC1)
+
+// ==========================================
+// Konfigurasi MQTT Broker (Mosquitto)
+// ==========================================
+const char* mqtt_server = "192.168.1.81";       // Ganti dengan IP Ubuntu Anda
+const int mqtt_port = 1883;
+const char* mqtt_client_id = "ESP32-Monitor";    // ID unik untuk client
+// Jika Mosquitto pakai username/password, uncomment dan isi:
+// const char* mqtt_user = "username";
+// const char* mqtt_pass = "password";
+
+// MQTT Topics
+const char* topic_data = "esp32/sensor/data";  // 1 topic untuk semua data
+const char* topic_status = "esp32/status";
 
 // ==========================================
 // Class untuk Mengelola Sensor DHT11
@@ -81,6 +97,43 @@ public:
 SensorDHT dhtSensor(DHTPIN, DHTTYPE);
 SensorLDR ldrSensor(LDRPIN);
 WiFiManager wifiManager;
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
+
+// ==========================================
+// Non-Blocking Delay Variables
+// ==========================================
+unsigned long waktuSebelumnya = 0;
+const unsigned long intervalBaca = 2000;  // Interval 2 detik
+
+// ==========================================
+// Fungsi untuk koneksi ke MQTT Broker
+// ==========================================
+void connectMQTT()
+{
+  while (!mqttClient.connected())
+  {
+    Serial.print(">> Mencoba koneksi ke MQTT Broker...");
+    
+    // Jika pakai username/password, uncomment baris ini:
+    // if (mqttClient.connect(mqtt_client_id, mqtt_user, mqtt_pass))
+    
+    // Tanpa username/password:
+    if (mqttClient.connect(mqtt_client_id))
+    {
+      Serial.println(" Terhubung!");
+      // Publish status online
+      mqttClient.publish(topic_status, "online");
+    }
+    else
+    {
+      Serial.print(" Gagal, rc=");
+      Serial.print(mqttClient.state());
+      Serial.println(" Coba lagi dalam 5 detik...");
+      delay(5000);
+    }
+  }
+}
 
 void setup()
 {
@@ -120,33 +173,86 @@ void setup()
   // Memulai kedua sensor
   dhtSensor.mulai();
   ldrSensor.mulai();
+
+  // ==========================================
+  // Konfigurasi MQTT
+  // ==========================================
+  Serial.println("\n>> Menghubungkan ke MQTT Broker...");
+  mqttClient.setServer(mqtt_server, mqtt_port);
+  connectMQTT();
+  
+  Serial.println("=================================\n");
 }
 
 void loop()
 {
-  // Jeda 2 detik (mengikuti kecepatan baca DHT11)
-  delay(2000);
-
-  // Perbarui data dari kedua sensor
-  dhtSensor.perbaruiData();
-  ldrSensor.perbaruiData();
-
-  // Tampilkan data DHT11 (jika tidak error)
-  Serial.print("Data Sensor -> ");
-  if (dhtSensor.apakahError())
+  // Pastikan MQTT tetap terhubung (non-blocking)
+  if (!mqttClient.connected())
   {
-    Serial.print("DHT11: [ERROR] | ");
+    connectMQTT();
   }
-  else
-  {
-    Serial.print("Suhu: ");
-    Serial.print(dhtSensor.getSuhu());
-    Serial.print(" °C, Kelembapan: ");
-    Serial.print(dhtSensor.getKelembapan());
-    Serial.print(" % | ");
-  }
+  mqttClient.loop();  // Selalu dipanggil untuk handle MQTT
 
-  // Tampilkan data LDR
-  Serial.print("Intensitas Cahaya (LDR): ");
-  Serial.println(ldrSensor.getNilaiCahaya());
+  // Non-Blocking Delay dengan millis()
+  unsigned long waktuSekarang = millis();
+  
+  if (waktuSekarang - waktuSebelumnya >= intervalBaca)
+  {
+    waktuSebelumnya = waktuSekarang;  // Update waktu terakhir
+
+    // Perbarui data dari kedua sensor
+    dhtSensor.perbaruiData();
+    ldrSensor.perbaruiData();
+
+    // Buat JSON document
+    JsonDocument doc;
+    
+    // Ambil data sensor
+    int nilaiCahaya = ldrSensor.getNilaiCahaya();
+    
+    // Tampilkan data di Serial
+    Serial.print("Data Sensor -> ");
+    
+    if (dhtSensor.apakahError())
+    {
+      Serial.print("DHT11: [ERROR] | ");
+      doc["error"] = "DHT11 Error";
+    }
+    else
+    {
+      float suhu = dhtSensor.getSuhu();
+      float kelembapan = dhtSensor.getKelembapan();
+      
+      Serial.print("Suhu: ");
+      Serial.print(suhu);
+      Serial.print(" °C, Kelembapan: ");
+      Serial.print(kelembapan);
+      Serial.print(" % | ");
+      
+      // Masukkan data ke JSON
+      doc["suhu"] = suhu;
+      doc["kelembapan"] = kelembapan;
+    }
+    
+    Serial.print("Intensitas Cahaya (LDR): ");
+    Serial.println(nilaiCahaya);
+    
+    // Tambahkan data cahaya dan timestamp
+    doc["cahaya"] = nilaiCahaya;
+    doc["timestamp"] = millis();
+    doc["device"] = "ESP32-Monitor";
+    
+    // Serialize JSON ke string
+    char jsonBuffer[256];
+    serializeJson(doc, jsonBuffer);
+    
+    // Publish semua data dalam 1 topic
+    mqttClient.publish(topic_data, jsonBuffer);
+    
+    Serial.print(">> Data JSON dipublish: ");
+    Serial.println(jsonBuffer);
+  }
+  
+  // Loop akan terus berjalan tanpa blocking
+  // MQTT tetap responsif untuk menerima/mengirim message
 }
