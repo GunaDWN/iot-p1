@@ -3,25 +3,27 @@
 #include <WiFiManager.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include "DHT.h"
 
 #define DHTPIN 23     // Pin data DHT11
 #define DHTTYPE DHT11 // Tipe sensor DHT
 #define LDRPIN 34     // Pin Analog LDR (ADC1)
+#define BUTTON_RESET 0 // Tombol BOOT di GPIO 0
 
 // ==========================================
-// Konfigurasi MQTT Broker (Mosquitto)
+// Konfigurasi MQTT Broker (akan diisi dari WiFiManager)
 // ==========================================
-const char* mqtt_server = "192.168.1.81";       // Ganti dengan IP Ubuntu Anda
-const int mqtt_port = 1883;
-const char* mqtt_client_id = "ESP32-Monitor";    // ID unik untuk client
-// Jika Mosquitto pakai username/password, uncomment dan isi:
-// const char* mqtt_user = "username";
-// const char* mqtt_pass = "password";
+char mqtt_server[40] = "192.168.1.81";  // Default value
+char mqtt_port[6] = "1883";              // Default port
+const char* mqtt_client_id = "ESP32-Monitor";
 
 // MQTT Topics
-const char* topic_data = "esp32/sensor/data";  // 1 topic untuk semua data
+const char* topic_data = "esp32/sensor/data";
 const char* topic_status = "esp32/status";
+
+// Preferences untuk simpan konfigurasi
+Preferences preferences;
 
 // ==========================================
 // Class untuk Mengelola Sensor DHT11
@@ -107,22 +109,62 @@ unsigned long waktuSebelumnya = 0;
 const unsigned long intervalBaca = 2000;  // Interval 2 detik
 
 // ==========================================
+// Fungsi untuk menyimpan konfigurasi MQTT
+// ==========================================
+void saveMQTTConfig()
+{
+  preferences.begin("mqtt-config", false);
+  preferences.putString("server", mqtt_server);
+  preferences.putString("port", mqtt_port);
+  preferences.end();
+  Serial.println(">> Konfigurasi MQTT disimpan!");
+}
+
+// ==========================================
+// Fungsi untuk memuat konfigurasi MQTT
+// ==========================================
+void loadMQTTConfig()
+{
+  preferences.begin("mqtt-config", true);
+  String savedServer = preferences.getString("server", "192.168.1.81");
+  String savedPort = preferences.getString("port", "1883");
+  preferences.end();
+  
+  savedServer.toCharArray(mqtt_server, 40);
+  savedPort.toCharArray(mqtt_port, 6);
+  
+  Serial.println(">> Konfigurasi MQTT dimuat:");
+  Serial.print("   Server: ");
+  Serial.println(mqtt_server);
+  Serial.print("   Port: ");
+  Serial.println(mqtt_port);
+}
+
+// ==========================================
+// Callback untuk menyimpan parameter WiFiManager
+// ==========================================
+void saveConfigCallback()
+{
+  Serial.println(">> Parameter baru diterima, menyimpan...");
+  saveMQTTConfig();
+}
+
+// ==========================================
 // Fungsi untuk koneksi ke MQTT Broker
 // ==========================================
 void connectMQTT()
 {
   while (!mqttClient.connected())
   {
-    Serial.print(">> Mencoba koneksi ke MQTT Broker...");
+    Serial.print(">> Mencoba koneksi ke MQTT Broker (");
+    Serial.print(mqtt_server);
+    Serial.print(":");
+    Serial.print(mqtt_port);
+    Serial.print(")...");
     
-    // Jika pakai username/password, uncomment baris ini:
-    // if (mqttClient.connect(mqtt_client_id, mqtt_user, mqtt_pass))
-    
-    // Tanpa username/password:
     if (mqttClient.connect(mqtt_client_id))
     {
       Serial.println(" Terhubung!");
-      // Publish status online
       mqttClient.publish(topic_status, "online");
     }
     else
@@ -143,24 +185,102 @@ void setup()
   Serial.println("=================================");
 
   // ==========================================
+  // Cek tombol BOOT untuk reset konfigurasi
+  // Tekan 4x dalam 5 detik untuk reset
+  // ==========================================
+  pinMode(BUTTON_RESET, INPUT_PULLUP);
+  
+  Serial.println("\n>> Tekan tombol BOOT 4x untuk reset konfigurasi...");
+  
+  int pressCount = 0;
+  unsigned long startTime = millis();
+  bool lastState = HIGH;
+  bool currentState;
+  
+  while (millis() - startTime < 5000) // 5 detik window
+  {
+    currentState = digitalRead(BUTTON_RESET);
+    
+    // Deteksi falling edge (tombol ditekan)
+    if (lastState == HIGH && currentState == LOW) {
+      pressCount++;
+      Serial.print(">> Press ");
+      Serial.print(pressCount);
+      Serial.println("/4");
+      
+      if (pressCount >= 4) {
+        Serial.println("\n>> 4x PRESS TERDETEKSI!");
+        Serial.println(">> Menghapus semua konfigurasi WiFi & MQTT...");
+        
+        // Reset WiFi settings
+        wifiManager.resetSettings();
+        
+        // Reset MQTT config
+        preferences.begin("mqtt-config", false);
+        preferences.clear();
+        preferences.end();
+        
+        Serial.println(">> ✓ Konfigurasi berhasil dihapus!");
+        Serial.println(">> ESP32 akan restart dalam 2 detik...");
+        delay(2000);
+        ESP.restart();
+      }
+      
+      delay(200); // Debounce delay
+    }
+    
+    lastState = currentState;
+    delay(10);
+  }
+  
+  Serial.println(">> Melanjutkan boot normal...\n");
+
+  // ==========================================
+  // Muat konfigurasi MQTT yang tersimpan
+  // ==========================================
+  loadMQTTConfig();
+
+  // ==========================================
   // Konfigurasi WiFi dengan WiFiManager
   // ==========================================
   Serial.println("\n>> Memulai koneksi WiFi...");
   
-  // Uncomment baris di bawah untuk mereset pengaturan WiFi (untuk testing)
+  // Uncomment baris di bawah untuk mereset pengaturan WiFi & MQTT (untuk testing)
   // wifiManager.resetSettings();
+  // preferences.begin("mqtt-config", false);
+  // preferences.clear();
+  // preferences.end();
   
-  // Membuat hotspot dengan nama "ESP32-Monitor"
-  // Jika tidak bisa connect, akan membuat AP dengan nama ini
-  // Password default: "password123" (bisa diubah atau dihapus)
+  // Buat custom parameter untuk MQTT
+  WiFiManagerParameter custom_mqtt_server("server", "MQTT Server/IP", mqtt_server, 40);
+  WiFiManagerParameter custom_mqtt_port("port", "MQTT Port", mqtt_port, 6);
+  WiFiManagerParameter custom_text("<br/><small>Masukkan alamat MQTT Broker (contoh: 192.168.1.100)</small>");
+  
+  // Tambahkan parameter ke WiFiManager
+  wifiManager.addParameter(&custom_text);
+  wifiManager.addParameter(&custom_mqtt_server);
+  wifiManager.addParameter(&custom_mqtt_port);
+  
+  // Set callback untuk menyimpan konfigurasi
+  wifiManager.setSaveConfigCallback(saveConfigCallback);
+  
+  // Set timeout untuk config portal
   wifiManager.setConfigPortalTimeout(180); // Timeout 3 menit
   
+  // Membuat hotspot dengan nama "ESP32-Monitor"
   if (!wifiManager.autoConnect("ESP32-Monitor", "password123"))
   {
     Serial.println(">> Gagal terkoneksi dan timeout tercapai");
     delay(3000);
-    ESP.restart(); // Reset dan coba lagi
+    ESP.restart();
   }
+
+  // Ambil nilai parameter yang diinput user
+  strcpy(mqtt_server, custom_mqtt_server.getValue());
+  strcpy(mqtt_port, custom_mqtt_port.getValue());
+  
+  // Simpan konfigurasi baru
+  saveMQTTConfig();
 
   // Jika sampai di sini, berarti sudah terhubung ke WiFi
   Serial.println("\n>> WiFi Terhubung!");
@@ -178,7 +298,8 @@ void setup()
   // Konfigurasi MQTT
   // ==========================================
   Serial.println("\n>> Menghubungkan ke MQTT Broker...");
-  mqttClient.setServer(mqtt_server, mqtt_port);
+  int port = atoi(mqtt_port);  // Convert string to int
+  mqttClient.setServer(mqtt_server, port);
   connectMQTT();
   
   Serial.println("=================================\n");
